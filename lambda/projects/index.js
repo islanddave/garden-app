@@ -138,8 +138,9 @@ export async function reparentCore(sql, { subjectId, newParentId, opId, expected
 }
 
 // WS-A1 project share route target. `/garden/:slug` is behind verifyToken like every other path here; the
-// "public" in the URL is historical. TWO independent boundaries still guard the projection; neither is an
-// auth check:
+// "public" in the URL is historical. Both statements are household-scoped (SEC-14): slugs are name-derived, so
+// the slug is guessable and protects nothing. A foreign slug must answer the missing slug's exact 404. TWO
+// more independent boundaries guard the projection; neither is an auth check:
 //   (1) ROW GATE: is_public on both the project and its events. CAVEAT: V4-PUBHIDE-001 removed the
 //       is_public toggle from every create/edit form and defaults it true server-side, so this gate hides
 //       only the 5 projects historically marked private and gives NO ongoing control (there is no UI to
@@ -149,9 +150,8 @@ export async function reparentCore(sql, { subjectId, newParentId, opId, expected
 //       is NEVER spread, so a newly-added or sensitive column can't leak.
 // Each is tested separately so neither can mask a regression in the other. slug is globally unique
 // (plant_projects_slug_key) and a bound parameter (neon tagged template), never string-interpolated.
-async function handlePublicProject(slug, secrets) {
+async function handlePublicProject(slug, { sql, householdIds }) {
   try {
-    const sql = neon(secrets.NEON_DATABASE_URL);
     // NO location of any kind: it would tell an anonymous reader this is a farmstead with a house and a
     // stable in a named town. The forbidden-column guard in public-route.test.js pins its absence.
     const rows = await sql`
@@ -166,6 +166,7 @@ async function handlePublicProject(slug, secrets) {
              to_char(c.start_date, 'YYYY-MM-DD') AS start_date
       FROM public.container c
       WHERE c.slug = ${slug}
+        AND c.created_by = ANY(${householdIds})
         AND c.is_public IS TRUE
         AND c.deleted_at IS NULL
         AND c.archived_at IS NULL
@@ -187,6 +188,8 @@ async function handlePublicProject(slug, secrets) {
         -- this read is deliberately unaliased (event-log-columns.test.js pins it in full).
         AND NOT EXISTS (SELECT 1 FROM public.garden_node ga
                          WHERE ga.id = event_log.plant_id AND ga.archived_at IS NOT NULL)
+        AND EXISTS (SELECT /* authz-parent-check */ 1 FROM public.container hc
+                     WHERE hc.id = event_log.project_id AND hc.created_by = ANY(${householdIds}))
       ORDER BY event_date DESC
       LIMIT 200
     `;
@@ -221,7 +224,7 @@ export const handler = async (event) => {
     resp, neon, requiredSecrets: ['CLERK_SECRET_KEY', 'NEON_DATABASE_URL'], onSecretsError: secretsFailure,
   });
   if (ctx.response) return ctx.response;
-  const { secrets, userId, sql } = ctx;
+  const { userId, sql } = ctx;
   const method = event.requestContext?.http?.method ?? 'GET';
   const rawPath = event.rawPath ?? '/api/projects';
   const qs = event.queryStringParameters ?? {};
@@ -234,7 +237,7 @@ export const handler = async (event) => {
     ? rawPath.match(/^\/api\/projects\/public\/([^/]+)$/)
     : null;
   if (publicMatch) {
-    return await handlePublicProject(publicMatch[1], secrets);
+    return await handlePublicProject(publicMatch[1], { sql, householdIds: householdScope(userId) });
   }
 
   // Must check /types routes before idMatch — otherwise 'types' is treated as a project UUID

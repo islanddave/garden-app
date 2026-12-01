@@ -126,8 +126,8 @@ describe('OPS-SCHEMAAUDITJOIN-001 — lambda/projects container column contract'
     expect(READS.handlers.length).toBeGreaterThan(0);
     // Exact count, not a floor: a new statement against this table should be reviewed against the
     // contract rather than inherit it. Update this number in the same commit that adds one.
-    expect(READS.statements).toHaveLength(11);
-    expect(READS.aliases).toEqual(['c', 'p', 'pp']);
+    expect(READS.statements).toHaveLength(12);
+    expect(READS.aliases).toEqual(['c', 'hc', 'p', 'pp']);
   });
 
   it('accounts for every unaliased container read', () => {

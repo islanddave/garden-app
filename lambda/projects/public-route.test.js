@@ -16,10 +16,12 @@
 //      not a redundant one; a regression that spreads a DB row or widens the SELECT surfaces
 //      here rather than in prod.
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { stubState, resetStubs } from '../_test-stubs/state.js';
+import { handler } from './index.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 // A construct NAMED IN A COMMENT is not that construct: deleting live code and leaving
@@ -101,11 +103,30 @@ describe('WS-A1 public share route', () => {
     // names on this site are House / Stable / Drive / Pasture, which disclose the property rather
     // than the garden. Asserted against decommented source, so the explanatory comment left at the
     // removal site in index.js cannot satisfy this guard.
+    // SEC-14's two household predicates are the only place an ownership column may appear. Each is cut out ONCE, by
+    // its exact text, and the scan runs on everything left: created_by in a SELECT list, in the response, or in a
+    // second predicate still reds.
+    const OWNERSHIP = {
+      project: 'AND c.created_by = ANY(${householdIds})',
+      events: 'AND hc.created_by = ANY(${householdIds})',
+    };
+    const projection = Object.values(OWNERSHIP).reduce((src, predicate) => src.replace(predicate, ''), publicFn);
+
     for (const forbidden of ['private_notes', 'created_by', 'assignee_user_id', 'workspace_id', 'cover_photo_path', 'location_path']) {
       it(`never references ${forbidden}`, () => {
-        expect(publicFn, `public handler leaks ${forbidden}`).not.toContain(forbidden);
+        expect(projection, `public handler leaks ${forbidden}`).not.toContain(forbidden);
       });
     }
+
+    it('gates the project SELECT on the household (SEC-14)', () => {
+      const projQuery = publicFn.slice(publicFn.indexOf('FROM public.container'), publicFn.indexOf('LIMIT 1'));
+      expect(projQuery).toContain(OWNERSHIP.project);
+    });
+
+    it('gates the event SELECT on the household, independently of the project read (SEC-14)', () => {
+      const evQuery = publicFn.slice(publicFn.indexOf('FROM event_log'), publicFn.indexOf('LIMIT 200'));
+      expect(evQuery).toContain(OWNERSHIP.events);
+    });
 
     it('builds the response key-by-key and never spreads a DB row', () => {
       // No object spread of a row/record inside the public handler.
@@ -135,5 +156,77 @@ describe('WS-A1 public share route', () => {
       const evQuery = publicFn.slice(publicFn.indexOf('FROM event_log'), publicFn.indexOf('LIMIT 200'));
       expect(evQuery, 'event query missing is_public row gate').toMatch(/AND\s+is_public\s+IS\s+TRUE/);
     });
+  });
+});
+
+// SEC-14, executed. The stub never evaluates SQL, so `answer` stands in for the one predicate under test: a
+// statement that binds the household yields its row only to the owner's household, one that does not yields it to
+// anyone. tests/integration/public-share.int.test.js is the real-Postgres twin.
+describe('SEC-14 — the share route answers only the owning household', () => {
+  const OWNER = 'user_share_owner';
+  const MATE = 'user_share_mate';
+  const STRANGER = 'user_share_stranger';
+  const SLUG = 'garlic-2026';
+  // Every column the row could carry, so a projection that widens has something to leak.
+  const PROJECT = {
+    id: '11111111-1111-4111-8111-111111111111', display_name: 'Garlic', slug: SLUG, status: 'active', species: 's',
+    variety: 'v', description: 'd', start_date: '2026-03-01', created_by: OWNER, private_notes: 'LEAK-private',
+    assignee_user_id: 'LEAK-assignee', workspace_id: 'LEAK-workspace', cover_photo_path: 'LEAK-cover', location_path: 'LEAK-location',
+  };
+  const EVENT = {
+    id: 'ev-1', event_type: 'observation', event_date: '2026-04-01', notes: 'EVENT-NOTE', quantity: 2,
+    created_by: OWNER, private_notes: 'LEAK-event',
+  };
+  const answer = (row) => (text, values) => {
+    const scoped = /created_by = ANY\(\?\)/.test(text);
+    return !scoped || values.some((v) => Array.isArray(v) && v.includes(OWNER)) ? [row] : [];
+  };
+  const projectRead = (text) => text.includes('public-slug');
+  const eventsRead = (text) => /FROM event_log\b/.test(text);
+  const db = ({ project = answer(PROJECT), events = answer(EVENT) } = {}) => {
+    stubState.sqlHandler = (text, values) => {
+      if (projectRead(text)) return values.includes(SLUG) ? project(text, values) : [];
+      if (eventsRead(text)) return events(text, values);
+      throw new Error(`unexpected statement: ${text}`);
+    };
+  };
+  const get = async (as, slug = SLUG) => {
+    stubState.verifyTokenResult = { sub: as };
+    const r = await handler({
+      requestContext: { http: { method: 'GET' } }, rawPath: `/api/projects/public/${slug}`,
+      headers: { authorization: 'Bearer stub-token' },
+    });
+    return { status: r.statusCode, raw: r.body };
+  };
+
+  beforeEach(() => { resetStubs(); db(); });
+  afterEach(() => { vi.unstubAllEnvs(); });
+
+  it('a household member who is not the owner gets the project, its events and only the allowlisted keys', async () => {
+    vi.stubEnv('GARDEN_HOUSEHOLD_IDS', `${OWNER},${MATE}`);
+    const { status, raw } = await get(MATE);
+    expect(status).toBe(200);
+    const body = JSON.parse(raw);
+    expect(Object.keys(body).sort()).toEqual(['description', 'events', 'name', 'slug', 'species', 'start_date', 'status', 'variety']);
+    expect(body.events).toEqual([{ id: 'ev-1', event_type: 'observation', event_date: '2026-04-01', notes: 'EVENT-NOTE', quantity: 2 }]);
+    expect(raw).not.toContain('LEAK-');
+    expect(raw).not.toContain(OWNER);
+  });
+
+  it('another household gets the missing-slug 404, byte for byte, and no events read happens', async () => {
+    const missing = await get(STRANGER, 'no-such-slug');
+    stubState.sqlCalls.length = 0;
+    const foreign = await get(STRANGER);
+    expect(foreign).toEqual(missing);
+    expect(foreign).toEqual({ status: 404, raw: JSON.stringify({ error: 'Not found' }) });
+    expect(stubState.sqlCalls.some((c) => eventsRead(c.text))).toBe(false);
+  });
+
+  it('the events read is scoped on its own: a project row that slipped through still yields no foreign events', async () => {
+    db({ project: () => [PROJECT] });
+    const { status, raw } = await get(STRANGER);
+    expect(status).toBe(200);
+    expect(JSON.parse(raw).events).toEqual([]);
+    expect(raw).not.toContain('EVENT-NOTE');
   });
 });

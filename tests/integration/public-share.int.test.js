@@ -25,13 +25,21 @@
 // A separate is_public=FALSE event exists solely to prove the row gate drops it. Break (1) and the
 // row-gate tests fail; break (2) and the column tests fail; neither failure mode is hidden.
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
-import { directSql, callHandler, testRunId, insertProject } from './_harness.js'
+import { directSql, callHandler, testRunId, insertProject, setTestUserId } from './_harness.js'
 import { handler } from '../../lambda/projects/index.js'
 
 const RUN = testRunId()
 const OWNER = `pubshare_owner_${RUN}`
+// The caller is a household member who does NOT own the row, so narrowing the predicate to the caller's own id reds
+// every 200 below. FOREIGN is in neither's household (SEC-14).
+const VIEWER = `pubshare_viewer_${RUN}`
+const FOREIGN = `pubshare_foreign_${RUN}`
 const SLUG = `pub-share-${RUN}`
+const FOREIGN_SLUG = `pub-share-foreign-${RUN}`
+const ENV_KEY = 'GARDEN_HOUSEHOLD_IDS'
+let savedEnv
 let projectId
+let foreignProjectId
 let locationId
 
 // location_path was REMOVED from this projection 2026-08-27 (V4-PUBLICDISCLOSURE-001). It is
@@ -44,6 +52,9 @@ const FORBIDDEN_TOP = ['location_path', 'location_id', 'created_by', 'private_no
 const ALLOWED_EVENT = ['id', 'event_type', 'event_date', 'notes', 'quantity'].sort()
 
 beforeAll(async () => {
+  savedEnv = process.env[ENV_KEY]
+  process.env[ENV_KEY] = `${OWNER},${VIEWER}`
+  setTestUserId(VIEWER)
   projectId = (await insertProject({ name: 'pub-share-' + RUN, slug: SLUG, createdBy: OWNER })).id
   // NON-VACUITY for the location assertion. The project is given a REAL location with a tracer in
   // its name, so the pre-2026-08-27 handler would have returned location_path = that tracer. Without
@@ -66,11 +77,18 @@ beforeAll(async () => {
   await directSql`
     INSERT INTO event_log (project_id, event_type, event_date, is_public, notes, logged_by, created_by)
     VALUES (${projectId}, 'observation', NOW(), false, ${'HIDDENEVENT-' + RUN}, ${OWNER}, ${OWNER})`
+  // Another household's project: public, live, unarchived, with a public event. Only the household predicate can
+  // keep it from being served.
+  foreignProjectId = (await insertProject({ name: FOREIGN_SLUG, createdBy: FOREIGN })).id
+  await directSql`
+    INSERT INTO event_log (project_id, event_type, event_date, is_public, notes, logged_by, created_by)
+    VALUES (${foreignProjectId}, 'observation', NOW(), true, ${'FOREIGNEVENT-' + RUN}, ${FOREIGN}, ${FOREIGN})`
 })
 
 afterAll(async () => {
-  await directSql`DELETE FROM event_log WHERE created_by = ${OWNER}`
-  await directSql`DELETE FROM plant_projects WHERE created_by = ${OWNER}`
+  if (savedEnv === undefined) delete process.env[ENV_KEY]; else process.env[ENV_KEY] = savedEnv
+  await directSql`DELETE FROM event_log WHERE created_by IN (${OWNER}, ${FOREIGN})`
+  await directSql`DELETE FROM plant_projects WHERE created_by IN (${OWNER}, ${FOREIGN})`
   await directSql`DELETE FROM locations WHERE created_by = ${OWNER}`
 })
 
@@ -137,5 +155,27 @@ describe('LEAK-GATE public share — GET /api/projects/public/:slug row gate + d
     const { status } = await callHandler(handler, { method: 'GET', path: `/api/projects/public/${SLUG}` })
     expect(status).toBe(404)
     await directSql`UPDATE plant_projects SET archived_at = NULL WHERE id = ${projectId}`
+  })
+})
+
+describe('HOUSEHOLD GATE public share (SEC-14)', () => {
+  it('another household\'s public project answers the missing slug\'s exact 404', async () => {
+    const [row] = await directSql`SELECT is_public, deleted_at, archived_at FROM public.container WHERE id = ${foreignProjectId}`
+    expect(row, 'fixture must be refused by the household predicate alone').toEqual({ is_public: true, deleted_at: null, archived_at: null })
+    const missing = await callHandler(handler, { method: 'GET', path: `/api/projects/public/nope-${RUN}` })
+    const foreign = await callHandler(handler, { method: 'GET', path: `/api/projects/public/${FOREIGN_SLUG}` })
+    expect(foreign.status).toBe(404)
+    expect(foreign.raw).toEqual(missing.raw)
+  })
+
+  it('the same project is served to its own household, so the 404 above is the caller and not the fixture', async () => {
+    setTestUserId(FOREIGN)
+    try {
+      const { status, body } = await callHandler(handler, { method: 'GET', path: `/api/projects/public/${FOREIGN_SLUG}` })
+      expect(status).toBe(200)
+      expect(JSON.stringify(body)).toContain('FOREIGNEVENT-' + RUN)
+    } finally {
+      setTestUserId(VIEWER)
+    }
   })
 })

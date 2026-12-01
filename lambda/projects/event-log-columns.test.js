@@ -51,8 +51,9 @@ const UNALIASED_ARMS = [
   {
     file: 'index.js',
     // The public project event list. AND is_public IS TRUE is deny-by-default: drop it and
-    // private notes reach an unauthenticated page. Pinned in full for that reason.
-    pin: /SELECT id, event_type, event_date, notes, quantity\s+FROM event_log\s+WHERE project_id = \$\{row\.id\}\s+AND is_public IS TRUE\s+AND deleted_at IS NULL\s+AND NOT EXISTS \(SELECT 1 FROM public\.garden_node ga\s+WHERE ga\.id = event_log\.plant_id AND ga\.archived_at IS NOT NULL\)/,
+    // private notes reach an unauthenticated page. Pinned in full for that reason. The EXISTS is SEC-14's
+    // household predicate, anchored on the container because event_log.created_by is nullable.
+    pin: /SELECT id, event_type, event_date, notes, quantity\s+FROM event_log\s+WHERE project_id = \$\{row\.id\}\s+AND is_public IS TRUE\s+AND deleted_at IS NULL\s+AND NOT EXISTS \(SELECT 1 FROM public\.garden_node ga\s+WHERE ga\.id = event_log\.plant_id AND ga\.archived_at IS NOT NULL\)\s+AND EXISTS \(SELECT \/\* authz-parent-check \*\/ 1 FROM public\.container hc\s+WHERE hc\.id = event_log\.project_id AND hc\.created_by = ANY\(\$\{householdIds\}\)\)/,
     columns: [
       'id', 'event_type', 'event_date', 'notes', 'quantity', 'project_id', 'is_public',
       'deleted_at',
