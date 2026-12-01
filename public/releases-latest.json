@@ -1,7 +1,7 @@
 {
-  "version": "5.3.31",
-  "date": "2026-11-16",
+  "version": "5.3.32",
+  "date": "2026-12-01",
   "highlights": [
-    "Weather station emails now say OFFLINE when the station stops reporting, instead of NOT BOUND"
+    "Security update for the page router library"
   ]
 }
