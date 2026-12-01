@@ -61,9 +61,12 @@ function secretsFailure(err, { missing, keys }) {
 // cycle aborts the statement) + closure maintenance. (container is an auto-updatable view over
 // plant_projects; we write the base.)
 export async function reparentCore(sql, { subjectId, newParentId, opId, expectedVersion, userId, householdIds }) {
-  // 1. Idempotent replay: this op_id already recorded -> return the prior outcome, no re-move.
+  // 1. Idempotent replay: this op_id already recorded -> return the prior outcome, no re-move. Scoped (SEC-15) to the
+  // caller's household and to this subject, because this read runs before the ownership load below. A foreign
+  // op_id finds nothing here and is refused by reparent_op_uniq at the INSERT (the generic 409 in the catch).
   const prior = await sql`
     SELECT subject_id, new_parent_id, moved_at FROM reparent_event WHERE op_id = ${opId}
+      AND moved_by = ANY(${householdIds}) AND subject_id = ${subjectId}
   `;
   if (prior.length) {
     return { status: 200, body: { id: prior[0].subject_id, parent_project_id: prior[0].new_parent_id, moved_at: prior[0].moved_at, replayed: true } };
@@ -129,8 +132,14 @@ export async function reparentCore(sql, { subjectId, newParentId, opId, expected
     const msg = err?.message ?? String(err);
     if (/cycle/i.test(msg)) return { status: 422, body: { error: 'Move would create a cycle (target is a descendant of itself)', code: 'reparent_cycle' } };
     if (/reparent_op_uniq|duplicate key/i.test(msg)) {
-      const r = await sql`SELECT subject_id, new_parent_id, moved_at FROM reparent_event WHERE op_id = ${opId}`;
+      const r = await sql`
+        SELECT subject_id, new_parent_id, moved_at FROM reparent_event WHERE op_id = ${opId}
+          AND moved_by = ANY(${householdIds}) AND subject_id = ${subjectId}
+      `;
       if (r.length) return { status: 200, body: { id: r[0].subject_id, parent_project_id: r[0].new_parent_id, moved_at: r[0].moved_at, replayed: true } };
+      // Taken by a move outside this scope. Generic, as in lambda/plants/merge.js: it names neither that move nor
+      // the constraint. Any other duplicate key goes on to the handler's unique_violation.
+      if (/reparent_op_uniq/i.test(msg)) return { status: 409, body: { error: 'opId already used — choose a new opId' } };
     }
     if (/foreign key|fkey/i.test(msg)) return { status: 422, body: { error: 'New parent does not exist', code: 'reparent_parent_missing' } };
     throw err;
@@ -357,6 +366,7 @@ export const handler = async (event) => {
       const src = await sql`
         SELECT old_parent_id FROM reparent_event
         WHERE op_id = ${body.source_op_id} AND subject_id = ${subjectId}
+          AND moved_by = ANY(${householdIds})
       `;
       if (!src.length) return resp(404, { error: 'No reparent event found for source_op_id' });
       const out = await reparentCore(sql, {

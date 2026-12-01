@@ -23,6 +23,8 @@ import { handler as projectsHandler } from '../../lambda/projects/index.js'
 
 const RUN = testRunId()
 const USER = `user_int_rpws_${RUN}`
+// SEC-15: a second household, whose op_ids USER must not be able to replay or restore from.
+const FOREIGN = `user_int_rpws_foreign_${RUN}`
 const ENV_KEY = 'GARDEN_HOUSEHOLD_IDS'
 const SPACE = '00000000-0000-0000-0000-000000000001'
 
@@ -32,9 +34,15 @@ let parent, child
 // constant instead of copying the container's own workspace_id reds. created_by = USER: the spaces step of the
 // global sweep (_cleanup.js NS_SPACES) takes it on a failed run, and nothing hangs off it but these two containers.
 let fixtureSpace, otherParent, otherChild
+let foreignParent, foreignChild
 const ops = []
 
 const call = (method, path, body) => callHandler(projectsHandler, { method, path, body, userId: USER })
+// The stubbed verifyToken answers with the current test user, so a call as someone else sets and restores it.
+const callAs = async (user, method, path, body) => {
+  setTestUserId(user)
+  try { return await callHandler(projectsHandler, { method, path, body, userId: user }) } finally { setTestUserId(USER) }
+}
 const version = async (id) => (await directSql`SELECT version FROM plant_projects WHERE id = ${id}`)[0].version
 const eventOf = async (opId) => (await directSql`
   SELECT r.subject_id, r.old_parent_id, r.new_parent_id, r.moved_by, r.workspace_id,
@@ -54,14 +62,16 @@ beforeAll(async () => {
     VALUES (${name}, ${name}, 'category', ${USER}, ${fixtureSpace}) RETURNING id`)[0].id
   otherParent = await onFixtureSpace(`int-rpws-oparent-${RUN}`)
   otherChild = await onFixtureSpace(`int-rpws-ochild-${RUN}`)
+  foreignParent = (await insertProject({ name: `int-rpws-fparent-${RUN}`, createdBy: FOREIGN, kind: 'category' })).id
+  foreignChild = (await insertProject({ name: `int-rpws-fchild-${RUN}`, createdBy: FOREIGN, kind: 'category' })).id
 })
 
 afterAll(async () => {
   if (savedEnv === undefined) delete process.env[ENV_KEY]; else process.env[ENV_KEY] = savedEnv
   assertFixtureId(USER)
   await settle('reparent-workspace', [
-    () => directSql`DELETE FROM reparent_event WHERE moved_by = ${USER} OR op_id = ANY(${ops}::uuid[])`,
-    () => directSql`DELETE FROM plant_projects WHERE created_by = ${USER}`,
+    () => directSql`DELETE FROM reparent_event WHERE moved_by IN (${USER}, ${FOREIGN}) OR op_id = ANY(${ops}::uuid[])`,
+    () => directSql`DELETE FROM plant_projects WHERE created_by IN (${USER}, ${FOREIGN})`,
     () => directSql`DELETE FROM spaces WHERE created_by = ${USER}`,
   ])
 })
@@ -124,5 +134,57 @@ describe('V5-SPACESENTINELDOC-001 — a reparent copies the container\'s Space i
     expect(res.status).toBe(409)
     expect(res.body.error).toBe('Version conflict — reload and retry')
     expect(await eventOf(op)).toBeUndefined()
+  })
+})
+
+describe('SEC-15 — an op_id answers only the household that made the move, for the container it moved', () => {
+  let foreignOp
+  beforeAll(async () => {
+    foreignOp = randomUUID()
+    ops.push(foreignOp)
+    const res = await callAs(FOREIGN, 'POST', `/api/projects/${foreignChild}/reparent`,
+      { op_id: foreignOp, new_parent_id: foreignParent, expected_version: await version(foreignChild) })
+    expect(res.status, JSON.stringify(res.body)).toBe(200)
+  })
+
+  it('the owner\'s own retry of the same op_id is replayed, not re-run', async () => {
+    const v = await version(foreignChild)
+    const res = await callAs(FOREIGN, 'POST', `/api/projects/${foreignChild}/reparent`,
+      { op_id: foreignOp, new_parent_id: foreignParent, expected_version: v })
+    expect(res.status, JSON.stringify(res.body)).toBe(200)
+    expect(res.body).toMatchObject({ id: foreignChild, parent_project_id: foreignParent, replayed: true })
+    expect(await version(foreignChild)).toBe(v)
+  })
+
+  it('another household replaying it gets the generic 409, learns nothing, and its own container does not move', async () => {
+    const v = await version(child)
+    const res = await call('POST', `/api/projects/${child}/reparent`, { op_id: foreignOp, new_parent_id: parent, expected_version: v })
+    expect(res.status, JSON.stringify(res.body)).toBe(409)
+    expect(res.body).toEqual({ error: 'opId already used — choose a new opId' })
+    expect(await version(child)).toBe(v)
+    expect(await eventOf(foreignOp)).toMatchObject({ subject_id: foreignChild, moved_by: FOREIGN })
+  })
+
+  it('the same op_id aimed at the foreign container is the caller\'s plain 404', async () => {
+    const res = await call('POST', `/api/projects/${foreignChild}/reparent`,
+      { op_id: foreignOp, new_parent_id: null, expected_version: 1 })
+    expect(res.status).toBe(404)
+    expect(res.body).toEqual({ error: 'Project not found' })
+  })
+
+  it('the household\'s own op_id under a different container is the generic 409, not that container\'s outcome', async () => {
+    const res = await call('POST', `/api/projects/${parent}/reparent`,
+      { op_id: ops[0], new_parent_id: null, expected_version: await version(parent) })
+    expect(res.status, JSON.stringify(res.body)).toBe(409)
+    expect(res.body).toEqual({ error: 'opId already used — choose a new opId' })
+  })
+
+  it('restore: a foreign source_op_id answers exactly what an unknown one does', async () => {
+    const ask = (source) => call('POST', `/api/projects/${foreignChild}/reparent/restore`,
+      { op_id: randomUUID(), source_op_id: source, expected_version: 1 })
+    const unknown = await ask(randomUUID())
+    const foreign = await ask(foreignOp)
+    expect(unknown.status).toBe(404)
+    expect(foreign.raw).toEqual(unknown.raw)
   })
 })

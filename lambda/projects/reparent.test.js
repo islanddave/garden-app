@@ -50,7 +50,7 @@ describe('projects Lambda — V3-REPARENT-001 reparent + restore', () => {
     const i = SRC.indexOf('if (reparentRestoreMatch)');
     const block = SRC.slice(i, i + 1100);
     expect(block).toMatch(/source_op_id is required/);
-    expect(block).toMatch(/SELECT old_parent_id FROM reparent_event/);
+    expect(block).toMatch(/SELECT old_parent_id FROM reparent_event\s+WHERE op_id = \$\{body\.source_op_id\} AND subject_id = \$\{subjectId\}\s+AND moved_by = ANY\(\$\{householdIds\}\)/);
     expect(block).toMatch(/newParentId: src\[0\]\.old_parent_id/);
   });
 
@@ -58,7 +58,9 @@ describe('projects Lambda — V3-REPARENT-001 reparent + restore', () => {
     const i = SRC.indexOf('export async function reparentCore');
     const block = SRC.slice(i);
     // idempotent replay short-circuit before any write
-    expect(block).toMatch(/SELECT subject_id, new_parent_id, moved_at FROM reparent_event WHERE op_id = \$\{opId\}/);
+    // SEC-15: BOTH replay reads (the short-circuit and the unique-race one) carry the household and subject scope.
+    const replayReads = block.match(/SELECT subject_id, new_parent_id, moved_at FROM reparent_event WHERE op_id = \$\{opId\}\s+AND moved_by = ANY\(\$\{householdIds\}\) AND subject_id = \$\{subjectId\}/g) ?? [];
+    expect(replayReads).toHaveLength(2);
     expect(block).toMatch(/replayed: true/);
     // optimistic concurrency
     expect(block).toMatch(/Version conflict/);
@@ -162,5 +164,111 @@ describe('projects Lambda — D2b codes on the refusals the client reads', () =>
       .toEqual({ status: 409, body: { error: 'Unique violation', code: 'unique_violation' } });
     expect(loggedAt('error')).toMatchObject([{ msg: 'projects lambda error', code: '23505', constraint: 'x_key' }]);
     expect(console.warn).not.toHaveBeenCalled();
+  });
+});
+
+// SEC-15, executed. `matching` evaluates the `col = ANY(?)` / `col = ?` term in front of each bind, so a read that
+// drops its moved_by or subject_id term finds the row it must not. Real-Postgres twin:
+// tests/integration/reparent-workspace.int.test.js.
+describe('SEC-15 — a move op_id is answered only to the household that made it, for the container it moved', () => {
+  const USER = 'user_rp_caller';
+  const MATE = 'user_rp_mate';
+  const FOREIGN = 'user_rp_foreign';
+  const P = '11111111-1111-4111-8111-111111111111';
+  const Q = '22222222-2222-4222-8222-222222222222';
+  const OTHER_SUBJECT = '33333333-3333-4333-8333-333333333333';
+  const OP = '44444444-4444-4444-8444-444444444444';
+  const MOVED = '2026-11-01T00:00:00Z';
+  const TAKEN = { status: 409, body: { error: 'opId already used — choose a new opId' } };
+  const REPLAY = { status: 200, body: { id: P, parent_project_id: Q, moved_at: MOVED, replayed: true } };
+  const opTaken = () => Object.assign(new Error('duplicate key value violates unique constraint "reparent_op_uniq"'), { code: '23505', constraint: 'reparent_op_uniq' });
+
+  const matching = (text, values, rows) => {
+    const before = text.split('?');
+    return rows.filter((r) => values.every((v, i) => {
+      const any = before[i].match(/(\w+) = ANY\($/);
+      if (any) return v.includes(r[any[1]]);
+      const eq = before[i].match(/(\w+) = $/);
+      return eq ? r[eq[1]] === v : true;
+    }));
+  };
+  const recorded = (over = {}) => ({ op_id: OP, subject_id: P, old_parent_id: null, new_parent_id: Q, moved_at: MOVED, moved_by: FOREIGN, ...over });
+  // `events`: reparent_event as each successive read of it sees it (the last entry repeats). `moveError`: what the move CTE raises.
+  const db = ({ events, moveError = opTaken() }) => {
+    let reads = 0;
+    return (text, values) => {
+      if (text.includes('WITH tgt AS')) throw moveError;
+      if (text.includes('FROM reparent_event')) return matching(text, values, events[Math.min(reads++, events.length - 1)]);
+      if (text.includes('AS old_parent')) return [{ id: P, old_parent: null, version: 3 }];
+      return [{ id: Q }];
+    };
+  };
+  const move = (state) => {
+    const answer = db(state);
+    return reparentCore(async (strings, ...values) => answer(strings.join('?'), values),
+      { subjectId: P, newParentId: Q, opId: OP, expectedVersion: 3, userId: USER, householdIds: [USER, MATE] });
+  };
+
+  it('a household member\'s op_id replays its own outcome', async () => {
+    expect(await move({ events: [[recorded({ moved_by: MATE })]] })).toEqual(REPLAY);
+  });
+
+  it('another household\'s op_id is not a replay: the generic 409, and nothing of the recorded move', async () => {
+    expect(await move({ events: [[recorded()]] })).toEqual(TAKEN);
+  });
+
+  it('the household\'s own op_id under a DIFFERENT container is not a replay either', async () => {
+    expect(await move({ events: [[recorded({ moved_by: USER, subject_id: OTHER_SUBJECT })]] })).toEqual(TAKEN);
+  });
+
+  it('race: an identical op that landed between the two reads is replayed', async () => {
+    expect(await move({ events: [[], [recorded({ moved_by: MATE })]] })).toEqual(REPLAY);
+  });
+
+  it('race: another household\'s op that landed between the two reads is the generic 409', async () => {
+    expect(await move({ events: [[], [recorded()]] })).toEqual(TAKEN);
+  });
+
+  it('race: the household\'s own op for a different container is the generic 409', async () => {
+    expect(await move({ events: [[], [recorded({ moved_by: USER, subject_id: OTHER_SUBJECT })]] })).toEqual(TAKEN);
+  });
+
+  it('a duplicate key on any OTHER constraint is not called a taken op_id: it still reaches the handler\'s unique_violation', async () => {
+    const other = Object.assign(new Error('duplicate key value violates unique constraint "x_key"'), { code: '23505', constraint: 'x_key' });
+    await expect(move({ events: [[]], moveError: other })).rejects.toBe(other);
+  });
+
+  describe('restore', () => {
+    const SRC_OP = '55555555-5555-4555-8555-555555555555';
+    const restore = async (row) => {
+      const answer = db({ events: [row ? [row] : []] });
+      stubState.sqlHandler = (text, values) => (text.includes('SELECT old_parent_id FROM reparent_event')
+        ? matching(text, values, row ? [row] : []) : answer(text, values));
+      const r = await handler({
+        requestContext: { http: { method: 'POST' } }, rawPath: `/api/projects/${P}/reparent/restore`,
+        headers: { authorization: 'Bearer stub-token' }, queryStringParameters: {},
+        body: JSON.stringify({ op_id: OP, source_op_id: SRC_OP, expected_version: 99 }),
+      });
+      return { status: r.statusCode, body: JSON.parse(r.body) };
+    };
+    const NO_EVENT = { status: 404, body: { error: 'No reparent event found for source_op_id' } };
+
+    beforeEach(() => {
+      resetStubs();
+      stubState.verifyTokenResult = { sub: USER };
+      vi.stubEnv('GARDEN_HOUSEHOLD_IDS', `${USER},${MATE}`);
+    });
+    afterEach(() => { vi.unstubAllEnvs(); });
+
+    it('a household member\'s source_op_id is found (and goes on to the version check)', async () => {
+      const { status, body } = await restore(recorded({ op_id: SRC_OP, moved_by: MATE }));
+      expect(status).toBe(409);
+      expect(body.current_version).toBe(3);
+    });
+
+    it('another household\'s source_op_id answers exactly what a missing one does', async () => {
+      expect(await restore(null)).toEqual(NO_EVENT);
+      expect(await restore(recorded({ op_id: SRC_OP }))).toEqual(NO_EVENT);
+    });
   });
 });
