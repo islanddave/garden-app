@@ -1,5 +1,12 @@
 [
   {
+    "version": "5.3.33",
+    "date": "2026-12-01",
+    "highlights": [
+      "Public garden pages and container moves are checked against your household"
+    ]
+  },
+  {
     "version": "5.3.32",
     "date": "2026-12-01",
     "highlights": [
